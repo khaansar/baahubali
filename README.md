@@ -1,108 +1,65 @@
-# Testing Platform (baahubali)
+# Testing Platform backend
 
-A multi-module ed-tech backend built as a Spring Boot / Spring Cloud
-monorepo. A single API Gateway fronts three independently deployable
-services, handling JWT-based auth at the edge and forwarding trusted
-identity headers downstream.
+A Java 21, Spring Boot backend built as a Maven multi-module project.
 
-## Architecture
-```
-┌─────────────────────────────┐
-│            Client           │
-└──────────────┬──────────────┘
-               │ HTTPS
-               ▼
-┌─────────────────────────────────────────┐
-│              API Gateway                │
-│      Spring Cloud Gateway / WebFlux     │
-├─────────────────────────────────────────┤
-│  JWT Validation                         │
-│  Header Injection                       │
-│  Request Routing                        │
-└──────────────┬──────────────────────────┘
-               │
-        ┌──────┴──────┐
-        │             │
-        ▼             ▼
-┌───────────────┐  ┌────────────────┐
-│  IAM Service  │  │  Test Service  │
-├───────────────┤  ├────────────────┤
-│ Authentication│  │ Tests          │
-│ Users         │  │ Questions      │
-│ Authorization │  │ Categories     │
-│               │  │ Catalog        │
-│ Spring MVC    │  │ Spring MVC     │
-│ JPA           │  │ JPA            │
-└───────────────┘  └────────────────┘
-```
+## Prerequisites
 
-| Module | Responsibility |
-|---|---|
-| `api-gateway` | Single entry point for all client traffic. Validates the JWT in the `HttpOnly` cookie, strips spoofed identity headers, and injects trusted `X-User-Id` / `X-User-Role` headers before forwarding requests downstream. |
-| `iam-service` | Source of truth for user auth: registration, login, password hashing (`BCrypt`), JWT issuance and cookie delivery. |
-| `test-service` | Core domain service: categories, test series, mock tests, question bank, publishing workflow, and student-facing catalog endpoints. Emits Kafka events on publish for downstream consumers (e.g. `attempt-service`). |
-| `common` | Shared library all services depend on — currently provides the platform-wide OpenAPI/Swagger auto-configuration (see below). |
+- Docker with the Compose plugin, for running the services.
+- A MySQL-compatible database reachable from the containers. The Compose file starts Redis and Kafka, but **does not start MySQL**. The configured JDBC URLs require TLS and hostname verification.
+- OpenSSL to generate local JWT keys.
+- Java 21 for running Maven commands outside Docker. Maven itself is supplied by the wrapper.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for a deeper breakdown of
-each service's internal modules and the request lifecycle.
+## Local setup
 
-## Tech stack
+Run the following from the repository root:
 
-- Java 21, Spring Boot 4, Spring Cloud 2025.1.2
-- Spring Cloud Gateway (WebFlux) + Spring Security
-- Spring Data JPA, MySQL, Flyway migrations
-- Redis (rate limiting / caching), Kafka (event publishing)
-- springdoc-openapi (OpenAPI 3 / Swagger UI)
-- Maven multi-module build
+1. Create a root `.env` file using [.env.production.example](.env.production.example) as a starting reference. The example is wrapped in Markdown code fences: remove the opening ` ```dotenv ` and closing ` ``` ` lines when copying it. Replace the placeholder values and review each setting before starting.
 
-## Getting started
+2. Configure `.env` for the Compose network:
+   - Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, and `MYSQL_PASSWORD` for your reachable TLS-enabled database. Create the seven databases named by the `*_SERVICE_DATABASE` settings and grant the configured user access. Flyway is enabled in the example.
+   - Set `REDIS_HOST=baahubali-redis`, `REDIS_PORT=6379`, and a nonempty `REDIS_PASSWORD`. Set `KAFKA_BOOTSTRAP_SERVERS=baahubali-kafka:29092`; Compose sets `SPRING_KAFKA_BOOTSTRAP_SERVERS` for the services.
+   - Set the service URLs to the Compose service names and ports. Check each service's `application.yml` for its expected URL and context path.
+   - Replace the gateway and service authentication secrets, and add `CACHE_REFRESH_SECRET`. Set `FRONTEND_BASE_URL`, `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`, which are required by service configuration but absent from the example. Configure Google OAuth, SMTP, Cloudinary and Razorpay credentials for the features you intend to use.
+   - Set `JWT_PRIVATE_KEY_PATH=/run/secrets/jwt-private.pem` and `JWT_PUBLIC_KEY_PATH=/run/secrets/jwt-public.pem` to match the Compose mounts. Set the JWT issuer and audience consistently using the shared `.env` values.
 
-Requires Docker and Docker Compose.
+3. Create an RSA key pair in `secrets/` (PKCS#8 private key and public key):
 
-```bash
-git clone <repo-url>
-cd backend
-docker-compose up -d --build
-```
+   ```bash
+   mkdir -p secrets
+   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out secrets/jwt-private.pem
+   openssl pkey -in secrets/jwt-private.pem -pubout -out secrets/jwt-public.pem
+   ```
 
-This brings up `api-gateway` (host port `8080`), `iam-service`,
-`test-service`, MySQL, Redis, and Kafka on a shared bridge network. Only the
-gateway is exposed to the host by default — `iam-service` and `test-service`
-are reachable only from inside the Docker network, consistent with the
-gateway being the platform's only trust boundary.
+   Keep `.env` and private keys out of version control. Use separate secrets for each environment.
 
-Environment variables (JWT secret, DB credentials, CORS origins, etc.) are
-read from `.env` at the repo root plus a per-service `.env` in each
-module's own directory. Copy and adjust as needed for your environment
-before starting.
+4. Build and start the containers:
+
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f
+   ```
+
+   The gateway is available at `http://localhost:8080`. Inspect individual services with `docker compose logs -f <service-name>`. The first build downloads Maven dependencies and may take a while.
+
+5. To stop the stack, run `docker compose down`. Redis data is retained in a Docker volume.
 
 ## API documentation
 
-Each service exposes its own OpenAPI docs and Swagger UI, reachable through
-the gateway:
+Set `SPRINGDOC_ENABLED=true` in `.env` for local use and restart the services. The gateway's Swagger UI is at [http://localhost:8080/swagger-ui.html](http://localhost:8080/swagger-ui.html).
 
-| Service | Swagger UI |
-|---|---|
-| IAM Service | `http://localhost:8080/auth-api/swagger-ui.html` |
-| Test Service | `http://localhost:8080/tests-api/swagger-ui.html` |
+## Build and test
 
-Raw OpenAPI JSON is available at the same path with `swagger-ui.html`
-swapped for `v3/api-docs` (e.g. `http://localhost:8080/auth-api/v3/api-docs`).
+With Java 21 installed, run the same Maven verification used in CI:
 
-### Testing Attempt Service Background Workers (Cron)
+```bash
+./mvnw -B -ntp clean verify
+```
 
-The `attempt-service` runs two background scheduled workers:
-1. **Write-Behind Flush Worker (every 15s):** Persists Redis answers to MySQL.
-2. **Zombie Session Sweeper (every 2m):** Finds and automatically expires abandoned test sessions.
+On Windows PowerShell, use `./mvnw.cmd -B -ntp clean verify`. Some integration tests require Docker.
 
-**To manually trigger/test the Zombie Session Sweeper without waiting hours:**
-1. Login to get your auth cookie (via `/auth-api/register` or `login`).
-2. Create an **instantly expired** attempt by setting `durationMinutes: 0`:
-   \\\ash
-   curl --location 'http://localhost:8080/attempts-api' \
-   --header 'Content-Type: application/json' \
-   --header 'Cookie: ACCESS_TOKEN=<your_token>' \
-   --data '{"userId": "<user_id>", "testId": "test-456", "durationMinutes": 0}'
-   \\\
-3. Do not submit the attempt. Wait 2 minutes and check your backend logs (`docker logs attempt-service`) or query your MySQL `attempts` table. You will see the sweeper automatically detect the expired session, flush it, broadcast to Kafka, and mark it as `EXPIRED`.
+## Further documentation
 
+- [High-level flow diagrams](docs/hld/)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Production security](docs/PRODUCTION_SECURITY.md)
